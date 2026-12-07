@@ -446,27 +446,28 @@ to no module until a build compiles it, so it shows up under `CHECK`.
 
 ## How accurate is it?
 
-These numbers are from v7.3-2415-g7be4bc52fd9e, cross-checked with an
-x86 allmodconfig build of the whole tree (about 10 minutes on 128 CPUs).
+These numbers are from v7.4-rc6, cross-checked with an x86
+allmodconfig build of the whole tree (about 10 minutes on 128 CPUs).
 
-- The scan found 6054 candidates. 4560 of them were in files the build
-  compiled, and 4221 of those (92.6%) had no compiled reference at all.
-- The build found a use for the other 339, and the scan had already
-  caught every one: 329 `[paste-used]`, where a `##` macro call builds
-  the name, and 10 `[paste?]`, 2 of them also `[non-c?]`, where a build
-  rule generates the call.
-- The build can be fooled too. For 202 names it saw no use, yet a `##`
-  macro call builds them: the caller sees a declaration the same macro
-  pasted together, which carries no mark. octeontx2's mbox handler
-  lists and BPF kfuncs are most of them. They come out as rejected.
-- Another 341 build-clean names keep `[paste?]` and go to "check by
-  hand".
-- 11 build-clean `[via-unused]` helpers take the status of their
-  caller instead: one is rejected, since a `##` call uses the function
-  calling it, and 10 go to "check by hand".
+- The scan found 6059 candidates. The build compiled 4483 of them, and
+  3943 of those (88.0%) had no compiled reference at all.
+- The build found a use for the other 540, and the scan had already
+  caught every one: 529 `[paste-used]`, where a `##` macro call builds
+  the name, 10 `[paste?]`, 2 of them also `[non-c?]`, and one
+  `[non-c?]`, where a build rule generates the call. 195 of the 540
+  only the object link check saw: the caller sees a declaration the
+  same macro pasted together, which carries no mark. octeontx2's mbox
+  handlers (129) and BPF's `*_prog_ops` and `*_verifier_ops` (59) are
+  most of them.
+- The build can be fooled too: for 8 names it saw no use, yet a `##`
+  macro call builds them. They come out as rejected.
+- Another 310 build-clean names keep `[paste?]` or `[non-c?]` and go to
+  "check by hand", and 675 are in generated or imported code.
+- 79 build-clean `[via-unused]` helpers take the status of their
+  caller instead: one is rejected and 12 go to "check by hand".
 
-In the report that gives 3003 "Sure", 1094 "not built", 403 "check by
-hand" and 592 rejected. "No compiled reference" only holds for x86
+In the report that gives 2939 "Sure", 1160 "not built", 396 "check by
+hand" and 598 rejected. "No compiled reference" only holds for x86
 allmodconfig; the "not built" entries are mostly other architectures'
 code. Build those for their architecture and merge the results (see
 [Other architectures and configs](#other-architectures-and-configs))
