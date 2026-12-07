@@ -303,7 +303,12 @@ object links against is a real use, and the report shows the line in the
 (`foo.part.0`, `.isra.0`, `.constprop.0`, `.cold`, `.llvm.N`) count as
 `foo`; an object that only exports it does not count. Run `check` before
 deleting the build directory. `check` reads kbuild's `.*.cmd` files to
-tell which candidates were in compiled files at all.
+tell which candidates were in compiled files at all. A compiled file is
+not enough: a function or variable is only compiled when some object
+defines it, and an inline only when its line is outside every `#if`
+branch the build's `.config` rules out. Otherwise code under `#if 0` or
+a disabled `#ifdef` would come out "verified" with nothing having
+looked at it.
 
 "Verified" therefore means four things together. The scanner found
 no use anywhere in the tree, for any config or architecture. Every `##`

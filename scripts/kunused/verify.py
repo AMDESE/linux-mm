@@ -179,15 +179,23 @@ def nm_tool():
     return os.environ.get("CROSS_COMPILE", "") + "nm"
 
 
-def _undefined(objs):
-    r = subprocess.run([nm_tool(), "-A", "-u", "--no-sort", *objs],
+def symbols(objs):
+    """[(object, type, name)] for every symbol of 'objs'."""
+    r = subprocess.run([nm_tool(), "-A", "--no-sort", *objs],
                        capture_output=True, text=True, errors="replace")
     out = []
     for line in r.stdout.splitlines():
         f = line.split()
-        if len(f) >= 2 and f[0].endswith(":"):
-            out.append((f[0][:-1], f[-1]))
+        if len(f) >= 2:
+            out.append((f[0].split(":", 1)[0], f[-2], f[-1]))
     return out
+
+
+def all_symbols(objs, jobs=None):
+    with ThreadPoolExecutor(jobs or os.cpu_count()) as ex:
+        return [s for ss in ex.map(symbols, [objs[i:i + 256] for i in
+                                             range(0, len(objs), 256)])
+                for s in ss]
 
 
 def object_source(root, build, obj):
@@ -202,22 +210,30 @@ def object_source(root, build, obj):
 
 
 def link_refs(root, build, names):
-    """{name: (location, code)} for each of 'names' that some object
-    references without defining it: a call or load from assembly, inline
-    asm or another object, none of which the deprecated mark can see.
-    PREFIX + NAME from objcopy --prefix-symbols and the NAME.part.0,
-    .isra.0, .constprop.0, .cold, .llvm.N clones count as NAME.  A line
-    that only exports the symbol does not count."""
+    """({name: (location, code)}, defined).  The first has each of 'names'
+    that some object references without defining it: a call or load from
+    assembly, inline asm or another object, none of which the deprecated
+    mark can see.  'defined' has every name some object defines, so a
+    candidate whose file was compiled with its definition left out, under
+    '#if 0' say, can be told apart.  PREFIX + NAME from objcopy
+    --prefix-symbols and the NAME.part.0, .isra.0, .constprop.0, .cold,
+    .llvm.N clones count as NAME.  A line that only exports the symbol
+    does not count."""
     objs = []
     for d, _, files in os.walk(build):
         objs += [os.path.join(d, f) for f in files if f.endswith(".o") and
                  not f.endswith(".mod.o") and f != ".vmlinux.export.o"]
-    with ThreadPoolExecutor(os.cpu_count()) as ex:
-        found = [r for rs in ex.map(_undefined, [objs[i:i + 256] for i in
-                                                range(0, len(objs), 256)])
-                 for r in rs]
+    found = all_symbols(objs)
+    defined = set()
+    for _, typ, sym in found:
+        if typ not in "Uvw":
+            base = sym.split(".", 1)[0]
+            defined.add(base)
+            defined.add(unprefixed(base))
     names, out = set(names), {}
-    for obj, sym in found:
+    for obj, typ, sym in found:
+        if typ != "U":
+            continue
         base = sym.split(".", 1)[0]
         name = base if base in names else unprefixed(base)
         if name not in names or name in out:
@@ -235,6 +251,149 @@ def link_refs(root, build, names):
         uses = [h for h in hits if "EXPORT_SYMBOL" not in h[1]]
         out[name] = ((f"{src}:{uses[0][0]}", uses[0][1]) if uses else
                      (src, f"references {sym}"))
+    return out, defined
+
+
+def read_config(build):
+    """{CONFIG_FOO: value} from the build's .config."""
+    out = {}
+    try:
+        with open(os.path.join(build, ".config")) as f:
+            for line in f:
+                m = re.match(r"(CONFIG_\w+)=(.*)", line)
+                if m:
+                    out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return out
+
+
+COND_TOKEN_RE = re.compile(r"&&|\|\||[!()]|\w+|\S")
+
+
+class Unknown(Exception):
+    pass
+
+
+def cond_value(expr, config):
+    """An #if expression's value under 'config': True, False, or None when
+    it needs more than CONFIG_ options, 0 and 1, defined(), IS_ENABLED(),
+    IS_BUILTIN(), IS_MODULE(), '!', '&&', '||' and parentheses."""
+    toks, pos = COND_TOKEN_RE.findall(expr), 0
+
+    def take():
+        nonlocal pos
+        if pos >= len(toks):
+            raise Unknown
+        pos += 1
+        return toks[pos - 1]
+
+    def option(test, name):
+        if not name.startswith("CONFIG_"):
+            raise Unknown
+        if name.endswith("_MODULE") and config.get(name[:-7]) == "m":
+            val = "m"
+        else:
+            val = config.get(name)
+        if test == "defined":
+            return val is not None and not (val == "m" and
+                                            not name.endswith("_MODULE"))
+        return {"IS_ENABLED": val in ("y", "m"), "IS_BUILTIN": val == "y",
+                "IS_MODULE": val == "m"}[test]
+
+    def primary():
+        t = take()
+        if t == "!":
+            return not primary()
+        if t == "(":
+            v = either()
+            if take() != ")":
+                raise Unknown
+            return v
+        if t in ("defined", "IS_ENABLED", "IS_BUILTIN", "IS_MODULE"):
+            paren = pos < len(toks) and toks[pos] == "("
+            if paren:
+                take()
+            if t != "defined" and not paren:
+                raise Unknown
+            v = option(t, take())
+            if paren and take() != ")":
+                raise Unknown
+            return v
+        if t.isdigit():
+            return int(t) != 0
+        raise Unknown
+
+    def both():
+        v = primary()
+        while pos < len(toks) and toks[pos] == "&&":
+            take()
+            v = primary() and v
+        return v
+
+    def either():
+        v = both()
+        while pos < len(toks) and toks[pos] == "||":
+            take()
+            v = both() or v
+        return v
+
+    try:
+        v = either()
+        return v if pos == len(toks) else None
+    except Unknown:
+        return None
+
+
+DIRECTIVE_RE = re.compile(r"[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b"
+                          r"(.*)")
+
+
+def disabled_lines(text, config):
+    """Lines of 'text' (lexed) inside an #if branch that 'config' rules
+    out.  Conditions it cannot evaluate count as maybe taken."""
+    out, stack = set(), []          # [(this branch, some branch taken)]
+    lines = text.split("\n")
+    i = 0
+    while i < len(lines):
+        line, n = lines[i], i + 1
+        while line.endswith("\\") and i + 1 < len(lines):
+            i += 1
+            line = line[:-1] + " " + lines[i]
+        i += 1
+        m = DIRECTIVE_RE.match(line)
+        if not m:
+            if any(cur is False for cur, _ in stack):
+                out.add(n)
+            continue
+        kind, expr = m.group(1), m.group(2).strip()
+        if kind in ("if", "ifdef", "ifndef"):
+            if kind == "if":
+                v = cond_value(expr, config)
+            else:
+                v = cond_value(f"defined({expr.split()[0]})", config) \
+                    if expr else None
+                if kind == "ifndef" and v is not None:
+                    v = not v
+            stack.append((v, v))
+        elif not stack:
+            continue
+        elif kind == "elif":
+            _, taken = stack[-1]
+            v = cond_value(expr, config)
+            if taken is True or v is False:
+                cur = False
+            elif taken is False:
+                cur = v
+            else:
+                cur = None
+            stack[-1] = (cur, True if taken or cur else
+                         (False if taken is False and v is False else None))
+        elif kind == "else":
+            _, taken = stack[-1]
+            stack[-1] = (None if taken is None else not taken, True)
+        else:
+            stack.pop()
     return out
 
 
@@ -292,15 +451,30 @@ def check(worktree, build, log):
             else:
                 real.setdefault(name, []).append((f"{path}:{ln}", code))
 
-    linked = link_refs(root, build, {n for n, ms in by_name.items()
-                                     if ms[0]["kind"] != "inline"} - set(real))
+    linked, defined = link_refs(root, build, {
+        n for n, ms in by_name.items() if ms[0]["kind"] != "inline"} -
+        set(real))
     for name, use in linked.items():
         real.setdefault(name, []).append(use)
     counts["link"] = len(linked)
 
-    files = compiled_files(root, build)
-    built = {n for n, ms in by_name.items() if any(m["file"] in files
-                                                    for m in ms)}
+    # Compiled means the definition was: a function or variable must be
+    # in some object, an inline outside every #if branch .config rules
+    # out (its code may be inlined away, so no object shows it).
+    files, config, off = compiled_files(root, build), read_config(build), {}
+
+    def compiled(m):
+        if m["file"] not in files:
+            return False
+        if m["kind"] != "inline":
+            return m["name"] in defined
+        if m["file"] not in off:
+            off[m["file"]] = disabled_lines(
+                lex("\n".join(tree.lines(m["file"]))), config)
+        return m["line"] not in off[m["file"]]
+
+    built = {n for n, ms in by_name.items()
+             if n in real or any(compiled(m) for m in ms)}
     head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root,
                           capture_output=True, text=True).stdout.strip()
     return {

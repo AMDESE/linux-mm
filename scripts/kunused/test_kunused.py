@@ -799,13 +799,15 @@ class TestLinkRefs(unittest.TestCase):
             os.chdir(root)
             source.sym_prefixes.cache_clear()
             try:
-                got = verify.link_refs(root, build, {
+                got, defined = verify.link_refs(root, build, {
                     "lk_pi_fn", "lk_clone_fn", "lk_exp_fn", "lk_none"})
             finally:
                 os.chdir(cwd)
                 source.sym_prefixes.cache_clear()
             self.assertEqual(sorted(got), ["lk_clone_fn", "lk_pi_fn"])
             self.assertEqual(got["lk_pi_fn"][0], "arch/x/head.S:1")
+            self.assertIn("__ex_lk_exp_fn", defined)
+            self.assertNotIn("lk_exp_fn", defined)
 
 
 class TestVerify(Fixture):
@@ -852,6 +854,12 @@ class TestVerify(Fixture):
             f.write(f"deps_mm/e.o := \\\n  {wt}/mm/e.c \\\n"
                     f"  {wt}/include/linux/e.h \\\n"
                     f"  {wt}/include/linux/t.h \\\n")
+        # A compiled file only counts for the functions its object defines.
+        stub = os.path.join(build, "stub.c")
+        with open(stub, "w") as f:
+            f.write("int ext_unused(void) { return 0; }\n")
+        subprocess.run(["gcc", "-c", stub, "-o",
+                        os.path.join(build, "mm", "e.o")], check=True)
         log = os.path.join(build, "build.log")
         w = ("{}:{}:5: warning: '{}' is deprecated: KUNUSED {}"
              "[-Wdeprecated-declarations]\n")
@@ -880,6 +888,41 @@ class TestVerify(Fixture):
         self.assertIn("unused_inline", res["confirmed"])
         self.assertNotIn("ext_stub", res["confirmed"])
         self.assertIn("arch_override", res["not_built"])
+        # in a compiled file, but no object defines it
+        self.assertIn("ext_after_macro", res["not_built"])
+
+    def test_cond_value(self):
+        cfg = {"CONFIG_Y": "y", "CONFIG_M": "m", "CONFIG_N_INT": "3"}
+        for expr, want in [
+                ("0", False), ("1", True), ("defined(CONFIG_Y)", True),
+                ("defined CONFIG_M", False), ("defined(CONFIG_M_MODULE)", True),
+                ("IS_ENABLED(CONFIG_M)", True), ("IS_BUILTIN(CONFIG_M)", False),
+                ("IS_MODULE(CONFIG_M)", True), ("!defined(CONFIG_X)", True),
+                ("defined(CONFIG_N_INT)", True),
+                ("defined(CONFIG_Y) && !IS_ENABLED(CONFIG_X)", True),
+                ("defined(CONFIG_X) || (0 || IS_ENABLED(CONFIG_Y))", True),
+                ("defined(DEBUG)", None), ("CONFIG_N_INT > 2", None),
+                ("IS_REACHABLE(CONFIG_Y)", None), ("defined(", None)]:
+            self.assertEqual(verify.cond_value(expr, cfg), want, expr)
+
+    def test_disabled_lines(self):
+        text = ("#if 0\n"                       # 1
+                "a\n"                           # 2
+                "#elif defined(CONFIG_Y)\n"     # 3
+                "b\n"                           # 4
+                "#else\n"                       # 5
+                "c\n"                           # 6
+                "#endif\n"                      # 7
+                "#ifdef DEBUG\n"                # 8
+                "d\n"                           # 9
+                "#ifndef CONFIG_Y\n"            # 10
+                "e\n"                           # 11
+                "#endif\n"                      # 12
+                "#else\n"                       # 13
+                "f\n"                           # 14
+                "#endif\n")                     # 15
+        self.assertEqual(verify.disabled_lines(text, {"CONFIG_Y": "y"}),
+                         {2, 6, 11})
 
 
     def test_mark_refuses_other_commit(self):
@@ -977,6 +1020,11 @@ src = os.getcwd()
 with open(os.path.join(build, "mm", ".e.o.cmd"), "w") as f:
     f.write(f"deps_mm/e.o := \\\n  {src}/mm/e.c \\\n"
             f"  {src}/include/linux/e.h \\\n  {src}/include/linux/t.h\n")
+import subprocess
+with open(os.path.join(build, "stub.c"), "w") as f:
+    f.write("int ext_unused(void) { return 0; }\n")
+subprocess.run(["gcc", "-c", os.path.join(build, "stub.c"), "-o",
+                os.path.join(build, "mm", "e.o")], check=True)
 print("  CC      mm/e.o")
 print(f"{src}/mm/caller.c:4:5: warning: 'ext_stub' is deprecated: "
       "KUNUSED ext_stub [-Wdeprecated-declarations]")
