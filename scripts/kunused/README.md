@@ -217,7 +217,8 @@ kunused report cands.tsv [--verify kunused-verify.json] \
         [--filter linux-mm@kvack.org] [--tsv results.tsv] -o report.html
 ```
 
-This writes one self-contained page. Candidates are grouped by
+This writes one self-contained page, titled with the release and
+commit it was made from. Candidates are grouped by
 MAINTAINERS section, showing its mailing list, and sections are ranked by
 how many verified and not-built entries they have. Every candidate gets
 one status:
@@ -243,6 +244,11 @@ and the tags. The page can filter on all three, plus a text search:
 - **Tags:** for each tag, choose to show any entry, only entries with
   the tag, or only entries without it. For example, `exported: without`
   leaves out everything with an `EXPORT_SYMBOL()`.
+
+Clicking a location opens that line on git.kernel.org at the scanned
+commit. `--source-url` changes the link, with `{path}`, `{line}` and
+`{commit}` filled in; `--source-url ''` turns the links off. A scan of a
+tree with local changes gets no links.
 
 `--filter` matches a path, a MAINTAINERS section name or a mailing
 list, so `--filter linux-mm@kvack.org` gives everything mm owns. Run

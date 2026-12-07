@@ -163,8 +163,11 @@ def cmd_report(args):
         exports.check_tree(data)
         builds = exports.Builds(data)
         unneeded, names = exports.find(builds, args.jobs), builds.names
+    commit = tsv_commit(args.candidates)
     rep = Report(list(read_tsv(args.candidates)), ver, args.filter,
-                 exports=unneeded, export_builds=names)
+                 exports=unneeded, export_builds=names,
+                 version=pipeline.describe(commit),
+                 source_url=pipeline.source_link(args.source_url, commit))
     with open(args.output, "w") as f:
         f.write(rep.html())
     if args.tsv:
@@ -172,6 +175,14 @@ def cmd_report(args):
             f.write(rep.tsv())
     print(rep.text())
     print(f"-> {args.output}")
+
+
+def source_url(p):
+    p.add_argument("--source-url", default=pipeline.SOURCE_URL,
+                   metavar="URL",
+                   help="where a click on a location goes, with {commit}, "
+                   "{path} and {line} filled in; '' for no links (default: "
+                   "git.kernel.org, for commits in Linus' tree)")
 
 
 def parser():
@@ -209,6 +220,7 @@ def parser():
     p.add_argument("--keep", action="store_true",
                    help="keep the worktree and build directory, so the "
                    "next run builds incrementally")
+    source_url(p)
     p.set_defaults(func=pipeline.run)
 
     p = sub.add_parser("scan", help="scan the tree for unused code",
@@ -271,6 +283,7 @@ def parser():
                    metavar="FILE", help="default: %(default)s")
     p.add_argument("--tsv", metavar="FILE",
                    help="also write one line per candidate with its status")
+    source_url(p)
     p.set_defaults(func=cmd_report)
 
     p = sub.add_parser("paste", help="show why a name is [paste?] or "

@@ -1281,6 +1281,14 @@ class TestExports(unittest.TestCase):
                       'kernel/x.c:7', text)
         self.assertIn("not cross-checked with a build", text)
         self.assertIn("<code>kernel/user.c:3</code>", text)
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=self.root,
+                              capture_output=True, text=True).stdout.strip()
+        self.assertIn(f"<h1>Unused kernel code in Linux {head[:12]}</h1>",
+                      text)
+        self.assertIn(f"/tree/{{path}}?id={head}#n{{line}}", text)
+        r = self.run_kunused("report", cands, "--source-url", "", "-o", page)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("const SRC=", slurp(page))
 
     def test_5_stale_tree(self):
         save = os.path.join(self.tmp.name, "stale.json")

@@ -25,6 +25,9 @@ OUTPUTS = (
     ("verify.json", "what the build cross-check found"),
     ("build.log", "the build's KUNUSED warnings and its errors"),
 )
+# Where report locations link to; {commit}, {path} and {line} are filled in.
+SOURCE_URL = ("https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/"
+              "linux.git/tree/{path}?id={commit}#n{line}")
 
 
 def git_out(*args, cwd=None):
@@ -40,6 +43,27 @@ def tree_commit(cwd=None):
                         cwd=cwd):
         head += "-dirty"
     return head
+
+
+def describe(commit):
+    """'v7.4-rc6 (292ac9b693fa)' or 'v7.4-rc6-12-g1234567890ab' for the
+    report's title; None without a commit."""
+    if not commit:
+        return None
+    sha, dirty = commit.split("-dirty")[0], commit.endswith("-dirty")
+    tag = git_out("describe", "--tags", "--abbrev=12", "--match", "v[0-9]*",
+                  sha)
+    name = (tag if tag and sha[:12] in tag else
+            f"{tag} ({sha[:12]})" if tag else sha[:12])
+    return name + (" with local changes" if dirty else "")
+
+
+def source_link(template, commit):
+    """The report's link template for 'commit', or None when the
+    commit is unknown or has local changes."""
+    if not template or not commit or commit.endswith("-dirty"):
+        return None
+    return template.replace("{commit}", commit)
 
 
 def scan(jobs=None, only=None, extern_dirs=None):
@@ -183,7 +207,9 @@ def run(args):
                 " The report is not cross-checked.")
             ver = None
 
-    rep = Report(cands, ver)
+    commit = head if not args.no_build else tree_commit()
+    rep = Report(cands, ver, version=describe(commit),
+                 source_url=source_link(args.source_url, commit))
     with open(path["report.html"], "w") as f:
         f.write(rep.html())
     with open(path["results.tsv"], "w") as f:
