@@ -697,6 +697,36 @@ class TestScan(Fixture):
         self.assertNotIn("pending", out)
 
 
+class TestDeclares(unittest.TestCase):
+    def test_declares(self):
+        import externs
+        cases = {
+            "int foo(int a);": True,
+            "extern struct page * foo(gfp_t gfp);": True,
+            "size_t foo(void *dst); /* one-shot */": True,
+            "int foo(int a) __must_check; // see below": True,
+            "int foo(int (*cb)(void), int b);": True,
+            "\tx = (struct page * foo(a));": False,
+            "\treturn a * foo(b);": False,
+            "\tret = foo(a);": False,
+            "\tif (foo(a))": False,
+            "#define foo(x) bar(x)": True,
+        }
+        for code, want in cases.items():
+            with self.subTest(code=code):
+                self.assertEqual(externs.declares(code, "foo"), want)
+
+    def test_compiler_emitted(self):
+        import externs
+        for n in ("__ctzsi2", "__clzdi2", "__udivmoddi4", "__aeabi_uidiv",
+                  "llvm_gcda_start_file", "__asan_load8", "__stack_chk_fail"):
+            with self.subTest(n=n):
+                self.assertTrue(externs.COMPILER_EMITTED.match(n))
+        for n in ("__ctz_ok", "do_div", "__mulsi3_helper", "aeabi_x"):
+            with self.subTest(n=n):
+                self.assertFalse(externs.COMPILER_EMITTED.match(n))
+
+
 class TestSplits(unittest.TestCase):
     def test_every_split(self):
         from source import splits

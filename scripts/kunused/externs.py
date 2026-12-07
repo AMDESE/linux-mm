@@ -25,8 +25,14 @@ VAR_RE = re.compile(
     r"^(?!(?:static|extern|typedef|return)\b|(?:struct|union|enum)\s+\w+\s*[{;])"
     r"[A-Za-z_][\w \t*]*?[\s*]([A-Za-z_]\w*)\s*(?:\[[^\]\n]*\]\s*)*"
     r"(?:__\w+(?:\([^)\n]*\))?\s*)*(?:=|;)", re.M)
-COMPILER_EMITTED = re.compile(r"^__(?:asan|hwasan|msan|tsan|kcsan|ubsan|"
-                              r"sanitizer|gcov|cyg_profile|stack_chk)_")
+# Called from code the compiler generates, never by name: sanitizer and
+# profiling hooks, and the libgcc and ARM EABI helpers some architectures
+# need, such as __clzsi2 for __builtin_clz().
+COMPILER_EMITTED = re.compile(
+    r"^(?:__(?:asan|hwasan|msan|tsan|kcsan|ubsan|sanitizer|gcov|cyg_profile|"
+    r"stack_chk|aeabi)_|llvm_gc(?:da|ov)_|"
+    r"__(?:ashl|ashr|lshr|mul|div|mod|udiv|umod|udivmod|divmod|cmp|ucmp|neg|"
+    r"clz|ctz|ffs|popcount|parity|bswap)[sdt]i[234]$)")
 KEYWORDS = r"(?:return|else|do|case|goto|sizeof|typeof)\b"
 
 
@@ -90,6 +96,10 @@ COMMENT_RE = re.compile(r"\s*(//|/\*\*?(\s|$)|\*(\s|$))")
 # attribute macros without arguments, '*'.  No operators, so a call on a
 # continuation line ('rc : foo(x),', 'A + foo(x);') never qualifies.
 DECL_PREFIX = r"[A-Za-z_][\w \t*]*?"
+# After a prototype's parameters: attributes, then ';' or nothing (the
+# definition's '{' comes on the next line), then maybe a comment.
+DECL_END = (r"(?:\)\s*(?:__\w+\s*(?:\((?:[^()]|\([^()]*\))*\))?\s*)*;?)?"
+            r"\s*(?:/\*.*?\*/\s*|//.*)?$")
 
 
 @functools.lru_cache(maxsize=4096)
@@ -99,19 +109,23 @@ def _patterns(name):
         re.compile(rf"EXPORT_SYMBOL\w*\(\s*{n}\s*[,)]"),
         re.compile(rf"\s*#\s*(if|ifdef|ifndef|elif|undef|define\s+{n}\b)"),
         re.compile(rf"[ \t]*(?!{KEYWORDS})(?:extern\s+)?{DECL_PREFIX}"
-                   rf"\b{n}\s*\([^;{{]*\)?\s*;?$"),
+                   rf"\b{n}\s*\((?:[^;{{()]|\([^;{{()]*\))*{DECL_END}"),
         re.compile(rf"\s*extern\b[^;()=]*\b{n}\s*(\[[^\]]*\]\s*)*;"),
         re.compile(rf"\s*static\s+(__always_)?inline\b[^(=;]*\b{n}\s*\("),
         re.compile(rf"(?!{KEYWORDS}){DECL_PREFIX}\b{n}\s*\("),
+        # 'count * name(x,' on an indented line of a call split over
+        # lines; prototypes start in column 0
+        re.compile(rf"[ \t]+[^(]*\w\s+\*\s+{n}\s*\("),
     )
 
 
 def declares(code, name):
     """Is this line about 'name' without using it, wherever it appears?"""
-    export, cpp, proto, extern, stub, _ = _patterns(name)
+    export, cpp, proto, extern, stub, _, product = _patterns(name)
     return bool(COMMENT_RE.match(code) or     # comment line
                 export.search(code) or cpp.match(code) or
-                proto.match(code) or          # prototype
+                (proto.match(code) and        # prototype
+                 not product.match(code)) or
                 extern.match(code) or         # extern variable
                 stub.match(code))             # static inline !CONFIG stub
 

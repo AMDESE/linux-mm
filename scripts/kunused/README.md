@@ -206,6 +206,9 @@ The scan for non-static code covers the whole tree except `tools/`,
 tools or Rust glue, whose functions are called by name from places this
 tool can't see. Uses found in those directories still count. Use
 `--extern-dir DIR` (repeatable) to restrict the scan to some directories.
+Helpers that the compiler calls on its own (`__ctzsi2`, `__udivdi3`,
+`__aeabi_*`, sanitizer and gcov hooks) are never candidates: no source
+calls them by name.
 
 ## The HTML report
 
