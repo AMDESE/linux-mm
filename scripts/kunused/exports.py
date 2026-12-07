@@ -16,8 +16,10 @@ EXPORT_SYMBOL line goes, and "unused" when nothing does.  check_patch()
 asks the same question for just the symbols a patch touches.
 
 Use allmodconfig: every tristate user is a module there, so a symbol
-that some module could use is imported by one.  Modules that only build
-on other architectures need a build of each.
+that some module could use is imported by one.  Tristate code that a
+'select' builds in anyway is listed in modules.builtin; it is a module
+in other configs, so it counts as one.  Modules that only build on other
+architectures need a build of each.
 """
 import json
 import os
@@ -26,14 +28,15 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
 
 import externs
-from pipeline import git_out
+from pipeline import git_out, tree_commit
 from source import EXCLUDE, IDENT_RE
-from verify import build_name, nm_tool, object_source
+from verify import all_symbols, build_name, object_source
 
 MARKER = "__export_symbol_"
+BUILT_IN = " (built in)"
+MODFILE_RE = re.compile(r"KBUILD_MODFILE='\"([^\"]+)\"'")
 SYMBOL_GET = {"__symbol_get", "__symbol_get_gpl"}
 EXPORT_LINE_RE = re.compile(
     r"\b(EXPORT_SYMBOL\w*)\(\s*([A-Za-z_]\w*)\s*[,)]")
@@ -53,18 +56,6 @@ def readelf_tool():
     return os.environ.get("CROSS_COMPILE", "") + "readelf"
 
 
-def _symbols(objs):
-    """[(object, type, name)] for every symbol of 'objs'."""
-    r = subprocess.run([nm_tool(), "-A", "--no-sort", *objs],
-                       capture_output=True, text=True, errors="replace")
-    out = []
-    for line in r.stdout.splitlines():
-        f = line.split()
-        if len(f) >= 2:
-            out.append((f[0].split(":", 1)[0], f[-2], f[-1]))
-    return out
-
-
 def _symbol_gets(obj):
     """Names that symbol_get() looks up by string in 'obj'."""
     r = subprocess.run([readelf_tool(), "-p", ".no_trim_symbol", obj],
@@ -75,6 +66,26 @@ def _symbol_gets(obj):
 def _sources(root, build, objs):
     return {s for s in (object_source(root, build, os.path.join(build, o))
                         for o in objs) if s}
+
+
+def _built_in_modules(build):
+    """{modfile: [objects]} for the tristate code built into vmlinux."""
+    try:
+        with open(os.path.join(build, "modules.builtin")) as f:
+            names = {re.sub(r"^kernel/", "", l.strip())[:-3]
+                     for l in f if l.strip()}
+    except OSError:
+        return {}
+    out = defaultdict(list)
+    for d, _, files in os.walk(build):
+        for fn in files:
+            if not (fn.startswith(".") and fn.endswith(".o.cmd")):
+                continue
+            with open(os.path.join(d, fn), errors="replace") as f:
+                m = MODFILE_RE.search(f.read(65536))
+            if m and m.group(1) in names:
+                out[m.group(1)].append(os.path.join(d, fn[1:-4]))
+    return out
 
 
 def collect(build, jobs=None):
@@ -94,11 +105,7 @@ def collect(build, jobs=None):
     owner.update({os.path.join(build, m): m[:-2] for m in mods})
     objs = list(owner)[1:]
 
-    with ThreadPoolExecutor(jobs or os.cpu_count()) as ex:
-        found = [s for ss in ex.map(_symbols, [[vmlinux]] +
-                                    [objs[i:i + 256]
-                                     for i in range(0, len(objs), 256)])
-                 for s in ss]
+    found = all_symbols([vmlinux] + objs, jobs)
     exports, imports, getters = {}, defaultdict(set), {vmlinux}
     for obj, typ, name in found:
         mod = owner.get(obj)
@@ -124,6 +131,23 @@ def collect(build, jobs=None):
         except OSError:
             members = [m]
         modules[m[:-2]] = sorted(_sources(root, build, members))
+
+    # Built-in tristate code imports what it uses from the rest of
+    # vmlinux, but not what it exports itself.
+    homes, used = {}, defaultdict(set)
+    builtin = _built_in_modules(build)
+    member = {o: mod + BUILT_IN for mod, mobjs in builtin.items()
+              for o in mobjs}
+    for obj, typ, name in all_symbols(sorted(member), jobs):
+        if typ == "U":
+            used[name].add(member[obj])
+        elif name.startswith(MARKER):
+            homes[name[len(MARKER):]] = member[obj]
+    for name, mods in used.items():
+        imports[name] |= mods - {homes.get(name)}
+    for mod, mobjs in builtin.items():
+        modules[mod + BUILT_IN] = sorted(_sources(
+            root, build, [os.path.relpath(o, build) for o in mobjs]))
     built = set()
     for d, _, files in os.walk(build):
         built |= _sources(root, build, [
@@ -131,9 +155,9 @@ def collect(build, jobs=None):
             if f.endswith(".o") and not f.endswith(".mod.o")])
     return {"build": build_name(build), "dir": build,
             "commit": git_out("rev-parse", "HEAD", cwd=root),
-            "exports": exports,
+            "exports": exports, "homes": homes,
             "imports": {n: sorted(m) for n, m in imports.items()
-                        if n in exports},
+                        if n in exports and m},
             "modules": modules, "built": sorted(built)}
 
 
@@ -144,10 +168,26 @@ def load(sources, jobs=None):
         if os.path.isdir(s):
             print(f"kunused: reading {s}", file=sys.stderr)
             out.append(collect(s, jobs))
-        else:
+            continue
+        try:
             with open(s) as f:
                 out.append(json.load(f))
+        except ValueError:
+            sys.exit(f"kunused: {s} is neither a build directory nor a "
+                     "file written by --save")
     return out
+
+
+def check_tree(data):
+    """Uses are looked for in this tree, so it has to be what was built."""
+    head = tree_commit()
+    for d in data:
+        if d.get("commit") and head != d["commit"]:
+            here = (f"{head[:12]} with local changes" if head and
+                    head.endswith("-dirty") else (head or "?")[:12])
+            sys.exit(f"kunused: {d['build']} is a build of {d['commit'][:12]}"
+                     f" but this tree is at {here}; run in a clean checkout "
+                     "of that commit (-C DIR)")
 
 
 class Builds:
@@ -157,6 +197,7 @@ class Builds:
         self.names = [d["build"] for d in data]
         self.exported = defaultdict(list)       # name -> builds exporting it
         self.owner = {}                         # name -> vmlinux or module
+        self.home = {}                          # name -> built-in module
         self.imports = defaultdict(set)         # name -> importing modules
         self.src_mods = defaultdict(set)        # source -> its modules
         self.built = set()                      # every source compiled
@@ -164,6 +205,8 @@ class Builds:
             for name, mod in d["exports"].items():
                 self.exported[name].append(d["build"])
                 self.owner.setdefault(name, mod)
+            for name, mod in d.get("homes", {}).items():
+                self.home.setdefault(name, mod)
             for name, mods in d["imports"].items():
                 self.imports[name].update(mods)
             for mod, srcs in d["modules"].items():
@@ -347,18 +390,24 @@ def verdict(builds, name, uses, dropped_from):
     """('needed', {module: why}) when a module still uses 'name',
     ('unsure', [locations]) when the only uses are where no module
     mapping reaches (headers, Rust, files no build compiled), else
-    ('unneeded', [built-in uses])."""
-    mods = {m: "imports it" for m in builds.imports.get(name, ())
-            if m not in dropped_from}
+    ('unneeded', [built-in uses]).  Uses inside the module that defines
+    'name' do not need the export."""
+    home = {builds.owner.get(name), builds.home.get(name)}
+    mods = {m: ("built in here, a module in other configs"
+                if m.endswith(BUILT_IN) else "imports it")
+            for m in builds.imports.get(name, ())
+            if m not in dropped_from and m not in home}
     loose, builtin = [], []
     for path, n, _ in uses:
         if path.startswith(NOT_KERNEL):
             continue
         loc = f"{path}:{n}"
-        if path in builds.src_mods:
-            for m in builds.src_mods[path]:
+        outside = builds.src_mods.get(path, set()) - home
+        if outside:
+            for m in outside:
                 mods.setdefault(m, f"uses it at {loc}")
-        elif path.endswith((".c", ".S")) and path in builds.built:
+        elif path in builds.src_mods or \
+                path.endswith((".c", ".S")) and path in builds.built:
             builtin.append(loc)
         else:
             loose.append(loc)
@@ -375,7 +424,8 @@ def _few(locs, n=3):
 
 
 def _mods(mods, n=3):
-    items = [f"{m} ({why})" for m, why in sorted(mods.items())]
+    items = [f"{m.removesuffix(BUILT_IN) if why.startswith('built in') else m}"
+             f" ({why})" for m, why in sorted(mods.items())]
     return _few(items, n)
 
 

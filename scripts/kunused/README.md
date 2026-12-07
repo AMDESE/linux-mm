@@ -364,7 +364,9 @@ With `--exports`, the HTML report gets an "Unneeded exports" tab. You
 can filter it by status, export macro (`EXPORT_SYMBOL`, `_GPL`, `_NS`,
 `_NS_GPL`), build check, where the symbol is defined (vmlinux or a
 module) and tag. The scan and the exports must be of the same commit;
-`report` checks.
+`report` checks. `exports` and `report --exports` look for uses in the
+tree they run in, so run them in a clean checkout of the commit the
+build was made from (`-C DIR`); they refuse any other.
 
 The build check says whether a build settled the row. An export is
 build-verified when a build compiled its export line and, for unexport,
@@ -384,8 +386,12 @@ build imports is listed as:
   `EXPORT_SYMBOL` line goes.
 - `unused`: nothing uses it, so the symbol goes too, as for `scan`.
 
-Use allmodconfig: every tristate user is a module there, so a symbol a
-module could use is imported by one. Modules that only build on other
+Use allmodconfig: nearly every tristate user is a module there, so a
+symbol a module could use is imported by one. Tristate code that is
+built in anyway (`modules.builtin`; a `select`ed `ZSMALLOC=y`, for
+example) is a module in other configs, so its uses count as module uses
+too, read from the objects kbuild's `KBUILD_MODFILE` assigns to it. Uses
+inside the module that defines the symbol never need the export. Modules that only build on other
 architectures (powerpc KVM, arm64 drivers) need a build of each, so give
 `exports` one allmodconfig build per architecture before sending
 patches. `--save` keeps what a build exports and imports in a JSON file

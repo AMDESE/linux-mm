@@ -94,6 +94,7 @@ def cmd_check(args):
 
 def cmd_exports(args):
     data = exports.load(args.sources, args.jobs)
+    exports.check_tree(data)
     if args.save:
         if len(data) != 1:
             sys.exit("kunused: --save takes exactly one BUILD_DIR")
@@ -159,6 +160,7 @@ def cmd_report(args):
                 sys.exit(f"kunused: {args.candidates} was scanned at "
                          f"{scanned[:12]} but {d['build']} exports are of "
                          f"{d['commit'][:12]}")
+        exports.check_tree(data)
         builds = exports.Builds(data)
         unneeded, names = exports.find(builds, args.jobs), builds.names
     rep = Report(list(read_tsv(args.candidates)), ver, args.filter,

@@ -1100,6 +1100,19 @@ EXPORT_TREE = {
     "drivers/a/a.c": "int xp_needed(void);\nint xp_lost(void);\n"
                      "int a(void) { return xp_needed() + xp_lost(); }\n",
     "drivers/b/b.c": "void *b(void) { return symbol_get(xp_got); }\n",
+    # tristate, but built in: a module in other configs
+    "kernel/tri.c": "int xp_tri(void) { return 0; }\n"
+                    "EXPORT_SYMBOL(xp_tri);\n",
+    "lib/tri.c": "int xp_tri(void);\n"
+                 "int xp_tri_own(void) { return xp_tri(); }\n"
+                 "EXPORT_SYMBOL(xp_tri_own);\n",
+    "lib/tri2.c": "int xp_tri_own(void);\n"
+                  "int t2(void) { return xp_tri_own(); }\n",
+    # a module using its own export
+    "drivers/c/c1.c": "int xp_self(void) { return 0; }\n"
+                      "EXPORT_SYMBOL(xp_self);\n",
+    "drivers/c/c2.c": "int xp_self(void);\n"
+                      "int c2(void) { return xp_self(); }\n",
 }
 # What the fixture build compiles in place of the real kernel headers.
 EXPORT_H = r'''
@@ -1144,12 +1157,25 @@ class TestExports(unittest.TestCase):
                                 os.path.join(b, path[:-2] + ".o")],
                                check=True)
         subprocess.run(["ld", "-r", "-o", "vmlinux.o", "kernel/x.o",
-                        "kernel/user.o"], cwd=b, check=True)
+                        "kernel/user.o", "kernel/tri.o", "lib/tri.o",
+                        "lib/tri2.o"], cwd=b, check=True)
+        subprocess.run(["ld", "-r", "-o", "drivers/c/c.o", "drivers/c/c1.o",
+                        "drivers/c/c2.o"], cwd=b, check=True)
         with open(os.path.join(b, "modules.order"), "w") as f:
-            f.write("drivers/a/a.o\ndrivers/b/b.o\n")
+            f.write("drivers/a/a.o\ndrivers/b/b.o\ndrivers/c/c.o\n")
+        with open(os.path.join(b, "modules.builtin"), "w") as f:
+            f.write("kernel/lib/tri.ko\n")
         for m in ("drivers/a/a", "drivers/b/b"):
             with open(os.path.join(b, m + ".mod"), "w") as f:
                 f.write(m + ".o\n")
+        with open(os.path.join(b, "drivers/c/c.mod"), "w") as f:
+            f.write("drivers/c/c1.o drivers/c/c2.o\n")
+        for o in ("lib/tri", "lib/tri2", "kernel/tri"):
+            d, n = os.path.split(o)
+            mod = "lib/tri" if o.startswith("lib/") else o
+            with open(os.path.join(b, d, f".{n}.o.cmd"), "w") as f:
+                f.write(f"cmd_{o}.o := gcc -DKBUILD_MODFILE='\"{mod}\"' "
+                        f"-c -o {o}.o {o}.c\n")
         git(cls.root, "init", "-q")
         git(cls.root, "add", ".")
         git(cls.root, "commit", "-qm", "fixture")
@@ -1176,6 +1202,11 @@ class TestExports(unittest.TestCase):
                          ["drivers/b/b (symbol_get)"])
         self.assertEqual(data["modules"]["drivers/a/a"], ["drivers/a/a.c"])
         self.assertIn("kernel/user.c", data["built"])
+        self.assertEqual(data["imports"]["xp_tri"], ["lib/tri (built in)"])
+        self.assertEqual(data["homes"]["xp_tri_own"], "lib/tri (built in)")
+        self.assertNotIn("xp_tri_own", data["imports"])
+        self.assertEqual(data["modules"]["lib/tri (built in)"],
+                         ["lib/tri.c", "lib/tri2.c"])
 
     def test_2_exports(self):
         out = os.path.join(self.tmp.name, "x.tsv")
@@ -1184,8 +1215,8 @@ class TestExports(unittest.TestCase):
         with open(out) as f:
             rows = {l.split("\t")[1]: l.rstrip("\n").split("\t")
                     for l in f if not l.startswith("#")}
-        self.assertEqual(sorted(rows), ["xp_builtin", "xp_unused",
-                                        "xp_wrapped"])
+        self.assertEqual(sorted(rows), ["xp_builtin", "xp_self", "xp_tri_own",
+                                        "xp_unused", "xp_wrapped"])
         self.assertEqual(rows["xp_builtin"][0], "unexport")
         self.assertEqual(rows["xp_builtin"][3], "kernel/x.c:7")
         self.assertEqual(rows["xp_builtin"][4], "kernel/user.c:3")
@@ -1199,6 +1230,11 @@ class TestExports(unittest.TestCase):
         text = text.replace("EXPORT_SYMBOL(xp_builtin);\n", "")
         with open(x, "w") as f:
             f.write(text + "EXPORT_SYMBOL(xp_new);\n")
+        for path, line in (("kernel/tri.c", "EXPORT_SYMBOL(xp_tri);\n"),
+                           ("drivers/c/c1.c", "EXPORT_SYMBOL(xp_self);\n")):
+            t = slurp(os.path.join(self.root, path)).replace(line, "")
+            with open(os.path.join(self.root, path), "w") as f:
+                f.write(t)
         with open(os.path.join(self.root, "drivers/a/a.c"), "w") as f:
             f.write("int xp_needed(void);\nint xp_lost(void);\n"
                     "int a(void) { return xp_needed(); }\n")
@@ -1213,7 +1249,10 @@ class TestExports(unittest.TestCase):
                l.split(":", 1)[0] for l in r.stdout.splitlines()
                if re.match(r"\w+: \w+:", l)}
         self.assertEqual(got, {"xp_new": "WARNING", "xp_needed": "ERROR",
-                               "xp_builtin": "ok", "xp_lost": "NOTE"})
+                               "xp_builtin": "ok", "xp_lost": "NOTE",
+                               "xp_tri": "ERROR", "xp_self": "ok"})
+        self.assertIn("modules still use it: lib/tri (built in here, a module "
+                      "in other configs)", r.stdout)
         self.assertIn("kernel/user.c:3", r.stdout)
         self.assertIn("drivers/a/a (imports it)", r.stdout)
         self.assertIn("export at kernel/x.c:4 can go; nothing else uses "
@@ -1227,8 +1266,8 @@ class TestExports(unittest.TestCase):
         r = self.run_kunused("report", cands, "--exports", self.build, "-o",
                              page)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("3 exports no module imports in Linux/x86 7.0.0: "
-                      "2 unexport, 1 unused", r.stdout)
+        self.assertIn("5 exports no module imports in Linux/x86 7.0.0: "
+                      "4 unexport, 1 unused", r.stdout)
         text = slurp(page)
         self.assertIn('<a href="#exports">Unneeded exports', text)
         self.assertIn('data-xstatus="unused" data-xmacro='
@@ -1242,6 +1281,23 @@ class TestExports(unittest.TestCase):
                       'kernel/x.c:7', text)
         self.assertIn("not cross-checked with a build", text)
         self.assertIn("<code>kernel/user.c:3</code>", text)
+
+    def test_5_stale_tree(self):
+        save = os.path.join(self.tmp.name, "stale.json")
+        r = self.run_kunused("exports", self.build, "--save", save)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        git(self.root, "commit", "-q", "--allow-empty", "-m", "later")
+        try:
+            r = self.run_kunused("exports", save)
+        finally:
+            git(self.root, "reset", "-q", "--hard", "HEAD~1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("but this tree is at", r.stderr)
+        with open(save, "w") as f:
+            f.write("not json\n")
+        r = self.run_kunused("exports", save)
+        self.assertIn("is neither a build directory nor a file written by "
+                      "--save", r.stderr)
 
     def test_export_check(self):
         import exports
