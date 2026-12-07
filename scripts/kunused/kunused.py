@@ -141,7 +141,10 @@ def cmd_report(args):
         results = []
         for path in args.verify:
             with open(path) as f:
-                results.append(json.load(f))
+                try:
+                    results.append(json.load(f))
+                except ValueError:
+                    sys.exit(f"kunused: {path} is not a verify.json file")
         ver = verify.merge(results)
         scanned = tsv_commit(args.candidates)
         if scanned and ver.get("commit") and scanned != ver["commit"]:
@@ -370,6 +373,10 @@ def main(argv=None):
         sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
+    except re.error as e:
+        sys.exit(f"kunused: bad regex '{e.pattern}': {e}")
+    except OSError as e:
+        sys.exit(f"kunused: {e}")
 
 
 if __name__ == "__main__":
