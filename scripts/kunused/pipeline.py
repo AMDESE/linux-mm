@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 Shivank Garg <shivankg@amd.com>
 """The whole workflow in one command: scan, mark, build, check, report."""
+import hashlib
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ import externs
 import inlines
 import pastes
 import verify
-from candidates import write_tsv
+from candidates import tsv_commit, write_tsv
 from report import Report
 from source import Index, tree_files
 
@@ -107,22 +108,26 @@ def configure(src, build, config, jobs):
     run_quiet(make + ["olddefconfig"], src)
 
 
-def build_tree(src, build, jobs, log_path):
+def build_tree(src, build, jobs, log_path, carry=()):
     """Build with make -k, keeping only KUNUSED warnings and errors.
-    Returns (files compiled, error lines)."""
+    'carry' are warnings of an earlier build for files make won't
+    compile again.  Returns (files compiled, error lines)."""
     kcflags = os.environ.get("KCFLAGS", "")
     cmd = ["make", "-k", f"-j{jobs}", f"O={build}",
            f"KCFLAGS={kcflags} -Wno-error=deprecated-declarations".strip()]
     start = shown = time.monotonic()
-    units, errors = 0, []
+    units, errors, seen = 0, [], set(carry)
     tty = sys.stdout.isatty()
-    with open(log_path, "w") as log, \
+    with open(log_path, "w", buffering=1) as log, \
          subprocess.Popen(cmd, cwd=src, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True,
                           errors="replace") as p:
+        log.writelines(carry)
         for line in p.stdout:
             if WARNING in line:
-                log.write(line)
+                if line not in seen:        # once per header, not per file
+                    seen.add(line)
+                    log.write(line)
             elif " error: " in line or line.startswith("make") and \
                     "***" in line:
                 log.write(line)
@@ -139,6 +144,78 @@ def build_tree(src, build, jobs, log_path):
     if tty:
         print()
     return units, errors
+
+
+def _digest(path):
+    with open(path, "rb") as f:
+        return hashlib.sha1(f.read()).digest()
+
+
+def reuse_worktree(src, head):
+    """Put a worktree an earlier --keep run left at 'head', unmarked.
+    Returns {path: (digest, mtime)} of the files the old run had
+    marked, for keep_times(), or None if 'src' can't be reused."""
+    if not os.path.isdir(src):
+        return None
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    top = git_out("rev-parse", "--show-toplevel", cwd=src)
+    if not top or os.path.realpath(top) != os.path.realpath(src) or \
+       git_out(*common, cwd=src) != git_out(*common):
+        return None
+    old = {}
+    for f in (git_out("diff", "--name-only", "-z", cwd=src) or "").split("\0"):
+        p = os.path.join(src, f)
+        if f and os.path.isfile(p):
+            old[p] = (_digest(p), os.stat(p).st_mtime_ns)
+    if git_out("checkout", "-q", "-f", "--detach", head, cwd=src) is None:
+        return None
+    marks = os.path.join(src, verify.MARKS_FILE)
+    if os.path.exists(marks):
+        os.remove(marks)
+    return old
+
+
+def keep_times(old):
+    """Give the files that came out of marking as they were before
+    their old times back, so make rebuilds only what changed.  Returns
+    the files that did change."""
+    changed = set()
+    for p, (digest, mtime) in old.items():
+        if os.path.isfile(p) and _digest(p) == digest:
+            os.utime(p, ns=(mtime, mtime))
+        else:
+            changed.add(p)
+    return changed
+
+
+def last_build(out):
+    """(commit, warnings) of the build an earlier run left in 'out', or
+    None.  make won't compile unchanged files again, so their warnings
+    have to come from here."""
+    try:
+        commit = tsv_commit(os.path.join(out, "candidates.tsv"))
+        with open(os.path.join(out, "build.log"), errors="replace") as f:
+            warnings = [line for line in f if WARNING in line]
+    except OSError:
+        return None
+    return (commit, warnings) if commit else None
+
+
+def carried(src, old, last, head):
+    """The warnings of the last build in files that are the same now:
+    not changed by marking, nor between the two commits.  A file that
+    changed is compiled again and warns again."""
+    commit, warnings = last
+    changed = keep_times(old)
+    now = git_out("diff", "--name-only", "-z", cwd=src) or ""
+    changed |= {os.path.join(src, f) for f in now.split("\0") if f} - set(old)
+    if commit != head:
+        moved = git_out("diff", "--name-only", "-z", commit, head, cwd=src)
+        if moved is None:
+            return None
+        changed |= {os.path.join(src, f) for f in moved.split("\0") if f}
+    return [w for w in warnings if w.split(":", 1)[0] not in changed], \
+        len(old) - len(changed & set(old))
 
 
 def remove_worktree(src):
@@ -174,10 +251,15 @@ def run(args):
             say(f"local changes are left out: the scan and build use "
                 f"HEAD ({head[:12]})")
         src, build = os.path.join(out, "src"), os.path.join(out, "build")
-        remove_worktree(src)
-        git_out("worktree", "prune")
-        if git_out("worktree", "add", "--detach", src, head) is None:
-            sys.exit(f"kunused: could not create a worktree at {src}")
+        last = last_build(out) if args.keep else None
+        old = reuse_worktree(src, head) if last else None
+        if old is not None:
+            say(f"reusing the worktree {src} and the build {build}")
+        else:
+            remove_worktree(src)
+            git_out("worktree", "prune")
+            if git_out("worktree", "add", "--detach", src, head) is None:
+                sys.exit(f"kunused: could not create a worktree at {src}")
         os.chdir(src)
 
         say(f"scanning the whole tree at {head[:12]}")
@@ -186,11 +268,24 @@ def run(args):
             write_tsv(cands, f, head)
         n, files, _ = verify.mark(src, cands, jobs)
         say(f"{len(cands)} candidates; marked {n} sites in {files} files")
+        carry = ()
+        if old is not None:
+            got = carried(src, old, last, head)
+            if got is None:
+                sys.exit(f"kunused: can't compare {last[0][:12]} with "
+                         f"{head[:12]}; run without --keep")
+            carry, kept = got
+            say(f"{kept} of them are unchanged since the last run; "
+                f"{len(carry)} warnings carried over")
 
         say(f"configuring {args.config} in {build}")
         configure(src, build, args.config, jobs)
-        say(f"building with -j{jobs}; this is a full kernel build")
-        units, errors = build_tree(src, build, jobs, path["build.log"])
+        how = ("only what changed" if old is not None
+               else "this is a full kernel build")
+        say(f"building with -j{jobs}; {how}")
+        units, errors = build_tree(src, build, jobs, path["build.log"],
+                                   carry)
+        say(f"compiled {units} files")
         if errors:
             say(f"{len(errors)} error lines; files that failed don't count "
                 "as compiled. First ones:")

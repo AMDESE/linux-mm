@@ -1026,8 +1026,10 @@ with open(os.path.join(build, "stub.c"), "w") as f:
 subprocess.run(["gcc", "-c", os.path.join(build, "stub.c"), "-o",
                 os.path.join(build, "mm", "e.o")], check=True)
 print("  CC      mm/e.o")
-print(f"{src}/mm/caller.c:4:5: warning: 'ext_stub' is deprecated: "
-      "KUNUSED ext_stub [-Wdeprecated-declarations]")
+for _ in range(0 if os.environ.get("FAKE_MAKE_UP_TO_DATE") else 2):
+    # every file including the header warns again
+    print(f"{src}/mm/caller.c:4:5: warning: 'ext_stub' is deprecated: "
+          "KUNUSED ext_stub [-Wdeprecated-declarations]")
 '''
 
 
@@ -1075,6 +1077,41 @@ class TestRun(Fixture):
                          subprocess.run(["git", "worktree", "list"],
                                         cwd=self.tree, capture_output=True,
                                         text=True).stdout)
+        self.assertEqual(slurp(os.path.join(out, "build.log")).count(
+            "KUNUSED ext_stub"), 1)
+
+    def test_run_keep(self):
+        out = os.path.join(self.tree, ".run-keep")
+        bindir = os.path.join(self.tree, ".bin-keep")
+        os.makedirs(bindir)
+        with open(os.path.join(bindir, "make"), "w") as f:
+            f.write(FAKE_MAKE)
+        os.chmod(os.path.join(bindir, "make"), 0o755)
+        env = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"])
+        kunused(self.tree, "run", "--keep", "-o", out, env=env)
+        marks = os.path.join(out, "src", verify.MARKS_FILE)
+        first = json.loads(slurp(marks))
+        stamp = os.path.join(out, "build", "stamp")
+        with open(stamp, "w") as f:
+            f.write("kept")
+        marked = os.path.join(out, "src", "mm", "e.c")
+        os.utime(marked, ns=(10**18, 10**18))
+        stub = self.results(out)["ext_stub"]
+        self.assertEqual(stub, "rejected")
+        # make compiles nothing this time, so the use the first build saw
+        # has to come from its log
+        text = kunused(self.tree, "run", "--keep", "-o", out,
+                       env=dict(env, FAKE_MAKE_UP_TO_DATE="1"))
+        self.assertIn("reusing the worktree", text)
+        self.assertIn("13 of them are unchanged since the last run; "
+                      "1 warnings carried over", text)
+        self.assertEqual(self.results(out)["ext_stub"], stub)
+        self.assertEqual(slurp(os.path.join(out, "build.log")).count(
+            "KUNUSED ext_stub"), 1)
+        self.assertTrue(os.path.exists(stamp))
+        self.assertEqual(os.stat(marked).st_mtime_ns, 10**18)
+        self.assertEqual(len(json.loads(slurp(marks))), len(first))
+        self.assertEqual(self.results(out)["ext_unused"], "verified")
 
 
 EXPORT_TREE = {

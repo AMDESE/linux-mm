@@ -82,12 +82,15 @@ Everything goes into `kunused-out/` next to the tree. Open
 | `results.tsv` | one line per candidate: status, name, kind, location, tags, MAINTAINERS section and list |
 | `candidates.tsv` | the raw scan, for `list`, `mark` and `report` |
 | `verify.json` | what the build cross-check found |
-| `build.log` | the build's KUNUSED warnings and its errors |
+| `build.log` | the build's KUNUSED warnings, each once, and its errors |
 
 The build is a full kernel build: about 10 minutes on 128 CPUs, an hour
 or more on a laptop, and about 15 GB of disk while it runs. The worktree
 and build directory are deleted at the end; `--keep` keeps them so the
-next run builds incrementally. Other options:
+next run builds incrementally: marked files that come out the same keep
+their old times, so make rebuilds only what changed, and the warnings
+of the files it doesn't compile again come from the last `build.log`.
+Other options:
 
 ```
 kunused run -o DIR                 # put the output somewhere else
