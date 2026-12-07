@@ -370,11 +370,13 @@ build was made from (`-C DIR`); they refuse any other.
 
 The build check says whether a build settled the row. An export is
 build-verified when a build compiled its export line and, for unexport,
-a compiled `.c` or `.S` file uses the symbol, or, for unused, the
-`--verify` cross-check saw no use. A use that cross-check saw turns an
+a compiled `.c` or `.S` file uses the symbol, or, for unused, the code
+tab says "Sure" for the symbol. The two tabs therefore agree: an unused
+export is only as sure as the symbol itself. A use the `--verify`
+cross-check saw, or a `##` macro call that builds the name, turns an
 unused export into unexport. Every other row is "check by hand", and its
 note says why: the export line is in a file no build compiled, only
-headers use the symbol, or the cross-check did not cover it.
+headers use the symbol, or the code tab has doubts.
 
 Each export leaves an `__export_symbol_<name>` marker in the object that
 defines it (`include/linux/export.h`). Each module object lists what it

@@ -1310,19 +1310,31 @@ class TestExports(unittest.TestCase):
                                     [(site, "EXPORT_SYMBOL")], list(uses),
                                     ["x86"], [], built)
 
-        self.assertEqual(export_check(mk("a", "unused"), verify),
+        code = {"a": {"confirmed"}, "p": {"rejected"}, "h": {"check"},
+                "g": {"confirmed", "generated"}}
+        self.assertEqual(export_check(mk("a", "unused"), verify, code),
                          ("verified", ""))
         c = mk("b", "unused")
-        self.assertEqual(export_check(c, verify),
+        self.assertEqual(export_check(c, verify, code),
                          ("verified", "the build saw a use at k/b.c:4"))
         self.assertEqual(c.status, "unexport")
-        self.assertEqual(export_check(mk("c", "unused"), verify)[0], "check")
+        # the code tab decides whether an unused export is sure
+        self.assertEqual(export_check(mk("c", "unused"), verify, code),
+                         ("check", "the code scan does not list it"))
+        self.assertEqual(export_check(mk("h", "unused"), verify, code),
+                         ("check", "the code tab says \u201cUnsure: check by "
+                          "hand\u201d"))
+        self.assertIn("Keep: generated",
+                      export_check(mk("g", "unused"), verify, code)[1])
+        c = mk("p", "unused")
+        self.assertEqual(export_check(c, verify, code)[0], "check")
+        self.assertEqual(c.status, "unexport")
         self.assertEqual(export_check(mk("a", "unused", "k/z.c:1"),
-                                      verify)[0], "check")
+                                      verify, code)[0], "check")
         self.assertEqual(export_check(mk("d", "unexport", uses=[
-            ("k/b.c", 3, "d();")]), None), ("verified", ""))
+            ("k/b.c", 3, "d();")]), None, {}), ("verified", ""))
         self.assertEqual(export_check(mk("d", "unexport", uses=[
-            ("k/x.h", 3, "d();")]), None)[0], "check")
+            ("k/x.h", 3, "d();")]), None, {})[0], "check")
 
     def test_parse_diff(self):
         import exports

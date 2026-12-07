@@ -129,7 +129,7 @@ XCHECK = [
 
 
 XCHECKCOLOR = {k: c for k, _, c, _ in XCHECK}
-XCHECKSHORT = {"verified": "verified", "check": "check"}
+LABEL = {t[0]: t[1] for t in TIERS}
 
 
 def macro_group(c):
@@ -138,27 +138,38 @@ def macro_group(c):
     return c.macro if c.macro in XMACROS else "other"
 
 
-def export_check(c, verify):
-    """('verified' or 'check', why) for an unneeded export.  A use the
+def export_check(c, verify, code):
+    """('verified' or 'check', why) for an unneeded export.  'code' has
+    the code tab's statuses of each name: an unused export is only
+    verified where the code tab is sure the symbol is unused.  A use the
     build saw turns 'unused' into 'unexport'."""
     if not c.sites:
         return "check", "exported by a macro or a generated file"
     if not c.site_built:
         return "check", "no build compiled the export line shown"
-    if c.status == "unused" and verify and c.name in verify["real_use"]:
-        loc, _ = verify["real_use"][c.name]
-        c.status = "unexport"
-        return "verified", f"the build saw a use at {loc}"
     if c.status == "unexport":
         if c.use_built:
             return "verified", ""
         return "check", ("no compiled file uses it, only headers or code "
                          "no build compiled: it may be unused")
+    tiers = code.get(c.name, set())
+    if verify and c.name in verify["real_use"]:
+        loc, _ = verify["real_use"][c.name]
+        c.status = "unexport"
+        return "verified", f"the build saw a use at {loc}"
+    if "rejected" in tiers:
+        c.status = "unexport"
+        return "check", ("a '##' macro call builds the name; kunused.py "
+                         f"paste {c.name} shows where")
     if not verify:
         return "check", "not cross-checked with a build (report --verify)"
-    if c.name in verify["confirmed"]:
+    if tiers == {"confirmed"}:
         return "verified", ""
-    return "check", "the build cross-check did not cover it"
+    if not tiers:
+        return "check", "the code scan does not list it"
+    worst = max(tiers - {"confirmed"}, key=lambda t: [x[0] for x in TIERS]
+                .index(t))
+    return "check", f"the code tab says \u201c{LABEL[worst]}\u201d"
 
 
 class Report:
@@ -170,7 +181,9 @@ class Report:
         maint = maintainers or Maintainers()
         filt = re.compile("|".join(filters)) if filters else None
         self.rows, self.via = [], {}
+        code = defaultdict(set)
         for c, (tier, via) in zip(cands, tiers(cands, verify)):
+            code[c.name].add(tier)
             sub = maint.lookup(c.path)
             if filt and not (any(filt.search(p) for p, _ in c.sites) or
                              any(filt.search(s) for s in sub)):
@@ -194,7 +207,7 @@ class Report:
         self.exports, self.export_builds = exports, sorted(set(export_builds))
         self.xby_sub, self.xcheck = defaultdict(list), {}
         for c in exports or ():
-            self.xcheck[id(c)] = export_check(c, verify)
+            self.xcheck[id(c)] = export_check(c, verify, code)
             sub = (maint.lookup(c.path()) if c.path() else
                    ("(no EXPORT_SYMBOL line in the tree)", ""))
             if filt and not (filt.search(c.path()) or filt.search(c.owner)
@@ -394,7 +407,8 @@ class Report:
               f'{"" if m == "none" else " checked"}>{labels.get(m, m)} '
               f"<small>{macros[m]}</small></label>"
               for m in XMACROS + ("other", "none") if macros[m]]
-        checks = Counter(self.xcheck[id(c)][0] for c in self.xrows)
+        checks = Counter(self.xcheck[id(c)][0] for c in self.xrows
+                         if c.sites)
         o.append("<span>build</span>")
         o += [f'<label title="{e(what)}"><input type="checkbox" '
               f'data-xcheck="{k}" checked>{label} <small>{checks[k]}'
@@ -454,7 +468,7 @@ class Report:
                          f"<td>{e(c.macro or '(macro)')}</td>"
                          f'<td><b class="st">{c.status}</b></td>'
                          f'<td><b class="st" style="--c:{XCHECKCOLOR[check]}"'
-                         f">{XCHECKSHORT[check]}</b></td>"
+                         f">{check}</b></td>"
                          f"<td>{e(c.owner)}</td><td>{badges}</td>"
                          f"<td>{uses}</td></tr>")
             o.append("</table></details>")
